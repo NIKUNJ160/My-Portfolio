@@ -24,14 +24,18 @@ console.log('🚀 Edge Analytics & Event Tracking System - E2E Test Runner');
 console.log('======================================================================\n');
 
 const tsxCli = path.resolve(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-const testFile = path.resolve(__dirname, 'analytics-e2e.test.ts');
+const testFiles = [
+  path.resolve(__dirname, 'tracker-templates.test.ts'),
+  path.resolve(__dirname, 'analytics-e2e.test.ts'),
+  path.resolve(__dirname, 'security-regression.test.ts')
+].filter((f) => fs.existsSync(f));
 
-if (!fs.existsSync(testFile)) {
-  console.error(`❌ Test file not found: ${testFile}`);
+if (testFiles.length === 0) {
+  console.error('❌ No test files found');
   process.exit(1);
 }
 
-const args = [tsxCli, '--test', testFile];
+const args = [tsxCli, '--test', ...testFiles];
 
 const startTime = Date.now();
 const child = spawn(process.execPath, args, {

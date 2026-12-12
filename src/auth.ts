@@ -39,8 +39,10 @@ export async function hashPassword(password: string): Promise<string> {
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   const [saltHex, originalHashHex] = storedHash.split(':');
   if (!saltHex || !originalHashHex) return false;
-  
-  const salt = new Uint8Array(saltHex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
+
+  const pairs = saltHex.match(/.{1,2}/g);
+  if (!pairs || pairs.length === 0) return false;
+  const salt = new Uint8Array(pairs.map(byte => parseInt(byte, 16)));
   const baseKey = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(password),

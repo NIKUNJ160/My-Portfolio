@@ -7,8 +7,8 @@ interface RateLimitRecord {
 
 const ipStore = new Map<string, RateLimitRecord>();
 
-// Clean up expired records periodically to prevent memory leaks
-setInterval(() => {
+// Clean up expired records periodically without blocking Node process exit
+const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [ip, record] of ipStore.entries()) {
     if (now > record.resetTime) {
@@ -16,6 +16,9 @@ setInterval(() => {
     }
   }
 }, 60 * 1000);
+if (typeof (cleanupTimer as any).unref === 'function') {
+  (cleanupTimer as any).unref();
+}
 
 export function rateLimiter(options: { maxRequests: number; windowMs: number }): MiddlewareHandler {
   const { maxRequests, windowMs } = options;

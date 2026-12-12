@@ -2,7 +2,7 @@ import { createSession } from '../src/auth';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-export const TEST_JWT_SECRET = 'default-jwt-secret-key-fallback';
+export const TEST_JWT_SECRET = 'test-only-ephemeral-jwt-secret';
 
 /**
  * Load environment variables from .env.local if present
