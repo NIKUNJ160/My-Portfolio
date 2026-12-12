@@ -17,10 +17,8 @@ describe('Milestone 2: Browser Tracker & Template Instrumentation Tests', () => 
       assert.ok(fs.existsSync(trackerPath), 'tracker.js file must exist at public/assets/js/tracker.js');
     });
 
-    it('should be lightweight (< 3000 bytes unminified/raw payload size)', () => {
+    it('should be lightweight (< 3072 bytes raw payload size)', () => {
       const stats = fs.statSync(trackerPath);
-      console.log(`tracker.js file size: ${stats.size} bytes`);
-      // The requirement states < 3KB
       assert.ok(stats.size < 3072, `tracker.js file size (${stats.size} bytes) must be less than 3KB (3072 bytes)`);
     });
   });

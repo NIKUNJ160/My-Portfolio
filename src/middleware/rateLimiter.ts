@@ -1,4 +1,5 @@
 import { MiddlewareHandler } from 'hono';
+import { getBindings } from '../lib/env';
 
 interface RateLimitRecord {
   count: number;
@@ -6,43 +7,56 @@ interface RateLimitRecord {
 }
 
 const ipStore = new Map<string, RateLimitRecord>();
+const MAX_STORE_ENTRIES = 1000;
+const MIN_KV_TTL_SECONDS = 60;
 
-// Clean up expired records periodically without blocking Node process exit
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
+function pruneExpired(now: number) {
+  if (ipStore.size < MAX_STORE_ENTRIES) return;
   for (const [ip, record] of ipStore.entries()) {
     if (now > record.resetTime) {
       ipStore.delete(ip);
     }
   }
-}, 60 * 1000);
-if (typeof (cleanupTimer as any).unref === 'function') {
-  (cleanupTimer as any).unref();
 }
 
 export function rateLimiter(options: { maxRequests: number; windowMs: number }): MiddlewareHandler {
   const { maxRequests, windowMs } = options;
 
   return async (c, next) => {
-    // Determine client IP address
-    const clientIp = c.req.header('x-forwarded-for')?.split(',')[0].trim() ||
-                     c.req.header('cf-connecting-ip') ||
-                     c.req.header('x-real-ip') ||
-                     '127.0.0.1';
+    const clientIp = c.req.header('cf-connecting-ip') ||
+      c.req.header('x-forwarded-for')?.split(',')[0].trim() ||
+      c.req.header('x-real-ip') ||
+      '127.0.0.1';
 
     const now = Date.now();
-    const record = ipStore.get(clientIp);
+    const { KV } = getBindings(c);
+    let record: RateLimitRecord | null = null;
+
+    if (KV) {
+      try {
+        const raw = await KV.get(`rl:${clientIp}`);
+        record = raw ? (JSON.parse(raw) as RateLimitRecord) : null;
+      } catch {
+        record = null;
+      }
+    } else {
+      pruneExpired(now);
+      record = ipStore.get(clientIp) || null;
+    }
 
     if (!record || now > record.resetTime) {
-      ipStore.set(clientIp, {
-        count: 1,
-        resetTime: now + windowMs
-      });
+      const nextRecord: RateLimitRecord = { count: 1, resetTime: now + windowMs };
+      if (KV) {
+        const ttl = Math.max(MIN_KV_TTL_SECONDS, Math.ceil(windowMs / 1000));
+        await KV.put(`rl:${clientIp}`, JSON.stringify(nextRecord), { expirationTtl: ttl }).catch(() => {});
+      } else {
+        ipStore.set(clientIp, nextRecord);
+      }
       return await next();
     }
 
     if (record.count >= maxRequests) {
-      const retryAfterSeconds = Math.ceil((record.resetTime - now) / 1000);
+      const retryAfterSeconds = Math.max(1, Math.ceil((record.resetTime - now) / 1000));
       c.header('Retry-After', String(retryAfterSeconds));
       return c.html(`
         <!DOCTYPE html>
@@ -66,7 +80,13 @@ export function rateLimiter(options: { maxRequests: number; windowMs: number }):
       `, 429);
     }
 
-    record.count += 1;
+    const updatedRecord: RateLimitRecord = { count: record.count + 1, resetTime: record.resetTime };
+    if (KV) {
+      const ttl = Math.max(MIN_KV_TTL_SECONDS, Math.ceil((record.resetTime - now) / 1000));
+      await KV.put(`rl:${clientIp}`, JSON.stringify(updatedRecord), { expirationTtl: ttl }).catch(() => {});
+    } else {
+      record.count += 1;
+    }
     return await next();
   };
 }

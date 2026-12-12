@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { Bindings, Variables, tryGetSupabaseClient } from '../lib/env';
+import { Bindings, Variables, tryGetDbClient } from '../lib/env';
 import { PageViewRecord, EventLogRecord, AnalyticsTrackPayload } from '../types';
 
 const analyticsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -76,8 +76,8 @@ analyticsRoutes.post('/api/analytics/track', async (c) => {
       }
     }
 
-    const supabase = tryGetSupabaseClient(c);
-    if (!supabase) {
+    const db = tryGetDbClient(c);
+    if (!db) {
       return c.json({ success: true, warning: 'queued/fallback: database credentials not configured' }, 200);
     }
 
@@ -92,9 +92,9 @@ analyticsRoutes.post('/api/analytics/track', async (c) => {
         country: country || null
       };
 
-      const { error } = await supabase.from('page_views').insert(record);
+      const { error } = await db.from('page_views').insert(record);
       if (error) {
-        console.warn('Supabase page_views insert warning:', error.message);
+        console.warn('page_views insert warning:', error.message);
         return c.json({ success: true, warning: 'queued/fallback' }, 200);
       }
     } else {
@@ -118,9 +118,9 @@ analyticsRoutes.post('/api/analytics/track', async (c) => {
         event_data: typeof eventData === 'object' && eventData !== null ? eventData : { value: eventData }
       };
 
-      const { error } = await supabase.from('event_logs').insert(record);
+      const { error } = await db.from('event_logs').insert(record);
       if (error) {
-        console.warn('Supabase event_logs insert warning:', error.message);
+        console.warn('event_logs insert warning:', error.message);
         return c.json({ success: true, warning: 'queued/fallback' }, 200);
       }
     }

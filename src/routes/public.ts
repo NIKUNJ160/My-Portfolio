@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
-import { SupabaseClient } from '@supabase/supabase-js';
-import { Bindings, Variables, getSafeOrigin, getSupabaseClient, tryGetSupabaseClient } from '../lib/env';
+import { Bindings, Variables, getSafeOrigin, getDbClient, tryGetDbClient } from '../lib/env';
+import { getCachedPortfolio, setCachedPortfolio } from '../lib/cache';
+import { DbClient } from '../lib/d1';
 import { escapeHtml } from '../lib/html';
 import { getCurrentUserRole } from '../middleware/auth';
 import {
@@ -13,8 +14,10 @@ import {
 
 const publicRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
-async function fetchPortfolioData(supabase: SupabaseClient | null) {
-  if (!supabase) {
+const PUBLIC_LIST_LIMIT = 50;
+
+async function fetchPortfolioData(db: DbClient | null) {
+  if (!db) {
     return { projects: [], skills: [], services: [], blogPosts: [], metadata: {}, testimonials: [] };
   }
   try {
@@ -25,11 +28,32 @@ async function fetchPortfolioData(supabase: SupabaseClient | null) {
       { data: dbTestimonials },
       { data: meta }
     ] = await Promise.all([
-      supabase.from('blog_posts').select('*').eq('is_published', 0).order('id', { ascending: false }),
-      supabase.from('blog_posts').select('*').eq('is_published', 1).order('created_at', { ascending: false }),
-      supabase.from('services').select('*').order('created_at', { ascending: true }),
-      supabase.from('testimonials').select('*').order('created_at', { ascending: false }),
-      supabase.from('site_metadata').select('*')
+      db
+        .from('blog_posts')
+        .select('id, title, slug, content, category, class_name, image_url, created_at')
+        .eq('is_published', 0)
+        .order('id', { ascending: false })
+        .limit(PUBLIC_LIST_LIMIT),
+      db
+        .from('blog_posts')
+        .select('id, title, slug, content, created_at')
+        .eq('is_published', 1)
+        .order('created_at', { ascending: false })
+        .limit(PUBLIC_LIST_LIMIT),
+      db
+        .from('services')
+        .select('id, title, description, icon')
+        .order('created_at', { ascending: true })
+        .limit(PUBLIC_LIST_LIMIT),
+      db
+        .from('testimonials')
+        .select('id, name, role, text, img')
+        .order('created_at', { ascending: false })
+        .limit(PUBLIC_LIST_LIMIT),
+      db
+        .from('site_metadata')
+        .select('key, value')
+        .limit(100)
     ]);
 
     const skills = [
@@ -39,18 +63,18 @@ async function fetchPortfolioData(supabase: SupabaseClient | null) {
 
     const metadata: Record<string, string> = {};
     if (meta) {
-      meta.forEach((row: any) => {
+      meta.forEach((row: { key: string; value: string }) => {
         metadata[row.key] = row.value;
       });
     }
 
-    const services = (dbServices || []).map((s: any) => ({
+    const services = (dbServices || []).map((s: { title: string; description: string; icon: string }) => ({
       title: s.title,
       desc: s.description,
       icon: s.icon
     }));
 
-    const testimonials = (dbTestimonials || []).map((t: any) => ({
+    const testimonials = (dbTestimonials || []).map((t: { name: string; role: string; text: string; img?: string }) => ({
       name: t.name,
       role: t.role,
       text: t.text,
@@ -64,42 +88,54 @@ async function fetchPortfolioData(supabase: SupabaseClient | null) {
 }
 
 publicRoutes.get('/', async (c) => {
-  const supabase = tryGetSupabaseClient(c);
-  const data = await fetchPortfolioData(supabase);
+  let portfolioData = await getCachedPortfolio<Awaited<ReturnType<typeof fetchPortfolioData>>>(c);
+  if (!portfolioData) {
+    const db = tryGetDbClient(c);
+    portfolioData = await fetchPortfolioData(db);
+    if (db) await setCachedPortfolio(c, portfolioData);
+  }
   const role = await getCurrentUserRole(c);
-  return c.html(homePage(data, role));
+  return c.html(homePage(portfolioData, role));
 });
 
 publicRoutes.get('/api/portfolio-data', async (c) => {
-  const supabase = tryGetSupabaseClient(c);
-  const data = await fetchPortfolioData(supabase);
-  return c.json(data);
+  let portfolioData = await getCachedPortfolio<Awaited<ReturnType<typeof fetchPortfolioData>>>(c);
+  if (!portfolioData) {
+    const db = tryGetDbClient(c);
+    portfolioData = await fetchPortfolioData(db);
+    if (db) await setCachedPortfolio(c, portfolioData);
+  }
+  return c.json(portfolioData);
 });
 
 publicRoutes.get('/api/metadata', async (c) => {
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: meta, error } = await supabase.from('site_metadata').select('*');
+    const db = getDbClient(c);
+    const { data: meta, error } = await db.from('site_metadata').select('key, value').limit(100);
     if (error) throw new Error(error.message);
 
     const metadata: Record<string, string> = {};
     if (meta) {
-      meta.forEach((row: any) => {
+      meta.forEach((row: { key: string; value: string }) => {
         metadata[row.key] = row.value;
       });
     }
     return c.json(metadata);
-  } catch (err: any) {
-    return c.json({ error: err.message }, 500);
+  } catch {
+    return c.json({ error: 'Failed to load site metadata.' }, 500);
   }
 });
 
 publicRoutes.get('/sitemap.xml', async (c) => {
-  let blogs: any[] = [];
+  let blogs: Array<{ slug: string }> = [];
   try {
-    const supabase = tryGetSupabaseClient(c);
-    if (supabase) {
-      const { data } = await supabase.from('blog_posts').select('slug, updated_at').eq('is_published', 1);
+    const db = tryGetDbClient(c);
+    if (db) {
+      const { data } = await db
+        .from('blog_posts')
+        .select('slug')
+        .eq('is_published', 1)
+        .limit(200);
       blogs = data || [];
     }
   } catch {}
@@ -152,9 +188,9 @@ publicRoutes.post('/contact', async (c) => {
   }
 
   try {
-    const supabase = getSupabaseClient(c);
+    const db = getDbClient(c);
     const contactDetails = phone ? `Reply to: ${email} | Phone: ${phone}` : `Reply to: ${email}`;
-    const { error } = await supabase.from('messages').insert({
+    const { error } = await db.from('messages').insert({
       subject: `Contact from ${name}`,
       body: `${message} (${contactDetails})`,
       status: 'new'
@@ -180,12 +216,13 @@ publicRoutes.get('/terms', async (c) => {
 publicRoutes.get('/blog', async (c) => {
   const role = await getCurrentUserRole(c);
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: posts, error } = await supabase
+    const db = getDbClient(c);
+    const { data: posts, error } = await db
       .from('blog_posts')
-      .select('*')
+      .select('id, title, slug, content, created_at')
       .eq('is_published', 1)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(PUBLIC_LIST_LIMIT);
     if (error) throw new Error(error.message);
     return c.html(blogListPage(posts || [], role));
   } catch {
@@ -197,10 +234,10 @@ publicRoutes.get('/blog/:slug', async (c) => {
   const slug = c.req.param('slug');
   const role = await getCurrentUserRole(c);
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: post, error } = await supabase
+    const db = getDbClient(c);
+    const { data: post, error } = await db
       .from('blog_posts')
-      .select('*')
+      .select('id, title, slug, content, created_at')
       .eq('slug', slug)
       .eq('is_published', 1)
       .single();

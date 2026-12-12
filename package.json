@@ -7,7 +7,6 @@
     "test:e2e": "node ./node_modules/tsx/dist/cli.mjs --test tests/analytics-e2e.test.ts"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.112.3",
     "hono": "^4.13.1"
   },
   "devDependencies": {

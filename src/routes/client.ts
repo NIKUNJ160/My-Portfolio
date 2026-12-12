@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { deleteCookie } from 'hono/cookie';
-import { Bindings, Variables, getSupabaseClient } from '../lib/env';
+import { Bindings, Variables, getBindings, getDbClient } from '../lib/env';
+import { ASSET_CATEGORIES, isAllowedValue, parsePositiveInt } from '../lib/validation';
 import {
   adminAuthMiddleware,
   getSessionFromCookie,
@@ -16,12 +17,7 @@ import {
 const clientRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-
-function parsePositiveInt(raw: string | undefined): number | null {
-  if (!raw) return null;
-  const num = Number.parseInt(raw, 10);
-  return Number.isFinite(num) && num > 0 ? num : null;
-}
+const CLIENT_LIST_LIMIT = 50;
 
 clientRoutes.get('/client/dashboard', userAuthMiddleware, async (c) => {
   const session = c.get('client_user');
@@ -29,18 +25,26 @@ clientRoutes.get('/client/dashboard', userAuthMiddleware, async (c) => {
   const successMsg = c.req.query('success');
 
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('*').eq('email', session.email).single();
+    const db = getDbClient(c);
+    const { data: user } = await db
+      .from('users')
+      .select('id, email, role')
+      .eq('email', session.email)
+      .single();
     if (!user) {
       deleteCookie(c, 'user_session', { path: '/' });
       return c.redirect('/user/login');
     }
 
-    const { data: project } = await supabase.from('client_projects').select('*').eq('client_id', user.id).single();
+    const { data: project } = await db
+      .from('client_projects')
+      .select('id, client_id, title, description, status, figma_link, staging_link, production_link')
+      .eq('client_id', user.id)
+      .single();
 
-    let milestones: any[] = [];
-    let invoices: any[] = [];
-    let assets: any[] = [];
+    let milestones: unknown[] = [];
+    let invoices: unknown[] = [];
+    let assets: unknown[] = [];
 
     if (project) {
       const [
@@ -48,15 +52,34 @@ clientRoutes.get('/client/dashboard', userAuthMiddleware, async (c) => {
         { data: invs },
         { data: asts }
       ] = await Promise.all([
-        supabase.from('project_milestones').select('*').eq('project_id', project.id).order('due_date', { ascending: true }),
-        supabase.from('invoices').select('*').eq('project_id', project.id).order('due_date', { ascending: true }),
-        supabase.from('client_assets').select('*').eq('client_id', user.id).order('created_at', { ascending: false })
+        db
+          .from('project_milestones')
+          .select('id, title, description, due_date, status')
+          .eq('project_id', project.id)
+          .order('due_date', { ascending: true })
+          .limit(CLIENT_LIST_LIMIT),
+        db
+          .from('invoices')
+          .select('id, invoice_number, amount, due_date, status, payment_url')
+          .eq('project_id', project.id)
+          .order('due_date', { ascending: true })
+          .limit(CLIENT_LIST_LIMIT),
+        db
+          .from('client_assets')
+          .select('id, category, description, file_name, file_url, created_at')
+          .eq('client_id', user.id)
+          .order('created_at', { ascending: false })
+          .limit(CLIENT_LIST_LIMIT)
       ]);
       milestones = ms || [];
       invoices = invs || [];
       assets = asts || [];
     } else {
-      const { data: proposals } = await supabase.from('project_proposals').select('id').eq('client_id', user.id).limit(1);
+      const { data: proposals } = await db
+        .from('project_proposals')
+        .select('id')
+        .eq('client_id', user.id)
+        .limit(1);
       if (!proposals || proposals.length === 0) {
         return c.redirect('/client/proposals/new');
       }
@@ -71,14 +94,14 @@ clientRoutes.get('/client/dashboard', userAuthMiddleware, async (c) => {
       error: errorMsg,
       success: successMsg
     }));
-  } catch (err: any) {
+  } catch {
     return c.html(clientDashboardPage({
       client: { email: session.email },
       project: null,
       milestones: [],
       invoices: [],
       assets: [],
-      error: 'An error occurred loading your dashboard: ' + err.message
+      error: 'An error occurred loading your dashboard. Please try again.'
     }));
   }
 });
@@ -86,13 +109,19 @@ clientRoutes.get('/client/dashboard', userAuthMiddleware, async (c) => {
 clientRoutes.post('/client/upload', userAuthMiddleware, async (c) => {
   const session = c.get('client_user');
   const body = await c.req.parseBody();
-  const category = String(body.category || 'Other');
+  const rawCategory = String(body.category || 'Other');
+  const category = isAllowedValue(rawCategory, ASSET_CATEGORIES) ? rawCategory : 'Other';
   const description = String(body.description || '').trim();
   const file = body.file as File;
 
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', session.email).single();
+    const db = getDbClient(c);
+    const { UPLOADS } = getBindings(c);
+    if (!UPLOADS) {
+      throw new Error('Object storage (Cloudflare R2) is not configured yet.');
+    }
+
+    const { data: user } = await db.from('users').select('id').eq('email', session.email).single();
     if (!user) throw new Error('User not found');
 
     if (!file || typeof file === 'string' || file.size === 0) {
@@ -105,30 +134,17 @@ clientRoutes.post('/client/upload', userAuthMiddleware, async (c) => {
     const fileName = file.name;
     const fileType = file.type || 'application/octet-stream';
     const cleanFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_');
-    const filePath = `${user.id}/${Date.now()}_${cleanFileName}`;
+    const objectName = `${Date.now()}_${cleanFileName}`;
+    const objectKey = `${user.id}/${objectName}`;
 
     const fileBuffer = await file.arrayBuffer();
-    const { error: uploadError } = await supabase.storage
-      .from('client-uploads')
-      .upload(filePath, fileBuffer, {
-        contentType: fileType,
-        duplex: 'half'
-      });
+    await UPLOADS.put(objectKey, fileBuffer, {
+      httpMetadata: { contentType: fileType }
+    });
 
-    if (uploadError) {
-      throw new Error(`Storage upload failed: ${uploadError.message}`);
-    }
+    const fileUrl = `/api/assets/${user.id}/${encodeURIComponent(objectName)}`;
 
-    const { data: urlData } = supabase.storage
-      .from('client-uploads')
-      .getPublicUrl(filePath);
-
-    const fileUrl = urlData?.publicUrl;
-    if (!fileUrl) {
-      throw new Error('Failed to generate uploaded file URL.');
-    }
-
-    const { error: dbError } = await supabase.from('client_assets').insert({
+    const { error: dbError } = await db.from('client_assets').insert({
       client_id: user.id,
       category,
       description,
@@ -136,12 +152,60 @@ clientRoutes.post('/client/upload', userAuthMiddleware, async (c) => {
       file_url: fileUrl
     });
 
-    if (dbError) throw new Error(dbError.message);
+    if (dbError) {
+      await UPLOADS.delete(objectKey).catch(() => {});
+      throw new Error('Failed to save uploaded asset record.');
+    }
 
     return c.redirect('/client/dashboard?success=Asset uploaded successfully.');
-  } catch (err: any) {
-    return c.redirect(`/client/dashboard?error=${encodeURIComponent(err.message)}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Upload failed.';
+    return c.redirect(`/client/dashboard?error=${encodeURIComponent(msg)}`);
   }
+});
+
+clientRoutes.get('/api/assets/:userId/:fileName', async (c) => {
+  const userId = parsePositiveInt(c.req.param('userId'));
+  const rawFileName = c.req.param('fileName');
+  if (!userId || !rawFileName || rawFileName.includes('..') || rawFileName.includes('/')) {
+    return c.text('Invalid asset path.', 400);
+  }
+
+  const adminSession = await getSessionFromCookie(c, 'admin_session', 'admin');
+  const userSession = adminSession ? null : await getSessionFromCookie(c, 'user_session', 'user');
+  if (!adminSession && !userSession) {
+    return c.text('Unauthorized', 401);
+  }
+
+  const { UPLOADS } = getBindings(c);
+  if (!UPLOADS) {
+    return c.text('Object storage (Cloudflare R2) is not configured.', 503);
+  }
+
+  if (!adminSession && userSession) {
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', userSession.email).single();
+    if (!user || user.id !== userId) {
+      return c.text('Forbidden', 403);
+    }
+  }
+
+  const objectKey = `${userId}/${decodeURIComponent(rawFileName)}`;
+  const obj = await UPLOADS.get(objectKey);
+  if (!obj) {
+    return c.notFound();
+  }
+
+  const data = await obj.arrayBuffer();
+  const contentType = obj.httpMetadata?.contentType || 'application/octet-stream';
+  return new Response(data, {
+    status: 200,
+    headers: {
+      'Content-Type': contentType,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=300'
+    }
+  });
 });
 
 clientRoutes.post('/client/message', userAuthMiddleware, async (c) => {
@@ -152,21 +216,22 @@ clientRoutes.post('/client/message', userAuthMiddleware, async (c) => {
 
   try {
     if (!subject || !messageBody) throw new Error('Subject and message are required.');
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', session.email).single();
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', session.email).single();
     if (!user) throw new Error('User not found');
 
-    const { error } = await supabase.from('messages').insert({
+    const { error } = await db.from('messages').insert({
       user_id: user.id,
       subject: `[Client Portal] ${subject}`,
       body: `${messageBody} (Reply to client: ${session.email})`,
       status: 'new'
     });
-    if (error) throw new Error(error.message);
+    if (error) throw new Error('Failed to send message.');
 
     return c.redirect('/client/dashboard?success=Message sent to Nikunj successfully.');
-  } catch (err: any) {
-    return c.redirect(`/client/dashboard?error=${encodeURIComponent(err.message)}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Failed to send message.';
+    return c.redirect(`/client/dashboard?error=${encodeURIComponent(msg)}`);
   }
 });
 
@@ -180,52 +245,54 @@ clientRoutes.post('/api/proposals', userAuthMiddleware, async (c) => {
   const session = c.get('client_user');
   const body = await c.req.parseBody();
   const title = String(body.title || '').trim();
-  const content_description = String(body.content_description || '').trim();
+  const contentDescription = String(body.content_description || '').trim();
   const rawBudget = body.budget ? Number.parseFloat(String(body.budget)) : null;
-  const budget = rawBudget !== null && Number.isFinite(rawBudget) ? rawBudget : null;
-  const tech_requirements = String(body.tech_requirements || '').trim();
-  const design_requirements = String(body.design_requirements || '').trim();
+  const budget = rawBudget !== null && Number.isFinite(rawBudget) && rawBudget >= 0 ? rawBudget : null;
+  const techRequirements = String(body.tech_requirements || '').trim();
+  const designRequirements = String(body.design_requirements || '').trim();
 
   try {
-    if (!title || !content_description) throw new Error('Title and description are required.');
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', session.email).single();
+    if (!title || !contentDescription) throw new Error('Title and description are required.');
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', session.email).single();
     if (!user) throw new Error('User not found');
 
-    const { error } = await supabase.from('project_proposals').insert({
+    const { error } = await db.from('project_proposals').insert({
       client_id: user.id,
       title,
-      content_description,
+      content_description: contentDescription,
       budget,
-      tech_requirements: tech_requirements || null,
-      design_requirements: design_requirements || null,
+      tech_requirements: techRequirements || null,
+      design_requirements: designRequirements || null,
       status: 'pending'
     });
-    if (error) throw new Error(error.message);
+    if (error) throw new Error('Failed to submit proposal.');
 
     return c.redirect('/client/proposals?success=Proposal submitted successfully.');
-  } catch (err: any) {
-    return c.redirect(`/client/dashboard?error=${encodeURIComponent(err.message)}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Proposal submission failed.';
+    return c.redirect(`/client/dashboard?error=${encodeURIComponent(msg)}`);
   }
 });
 
 clientRoutes.get('/client/proposals', userAuthMiddleware, async (c) => {
   const session = c.get('client_user');
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', session.email).single();
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', session.email).single();
     if (!user) throw new Error('User not found');
 
-    const { data: proposals, error } = await supabase
+    const { data: proposals, error } = await db
       .from('project_proposals')
-      .select('*')
+      .select('id, client_id, title, budget, status, created_at')
       .eq('client_id', user.id)
-      .order('created_at', { ascending: false });
-    if (error) throw new Error(error.message);
+      .order('created_at', { ascending: false })
+      .limit(CLIENT_LIST_LIMIT);
+    if (error) throw new Error('Failed to load proposals.');
 
     return c.html(proposalListPage(proposals || [], 'user'));
-  } catch (err: any) {
-    return c.redirect(`/client/dashboard?error=${encodeURIComponent(err.message)}`);
+  } catch {
+    return c.redirect('/client/dashboard?error=Unable+to+load+proposals.');
   }
 });
 
@@ -235,28 +302,29 @@ clientRoutes.get('/client/proposals/:id', userAuthMiddleware, async (c) => {
   if (!id) return c.redirect('/client/proposals?error=Invalid proposal ID.');
 
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', session.email).single();
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', session.email).single();
     if (!user) throw new Error('User not found');
 
-    const { data: proposal, error: propErr } = await supabase
+    const { data: proposal, error: propErr } = await db
       .from('project_proposals')
-      .select('*')
+      .select('id, client_id, title, content_description, budget, tech_requirements, design_requirements, status, created_at')
       .eq('id', id)
       .eq('client_id', user.id)
       .single();
     if (propErr || !proposal) throw new Error('Proposal not found');
 
-    const { data: comments, error: commErr } = await supabase
+    const { data: comments, error: commErr } = await db
       .from('proposal_comments')
-      .select('*')
+      .select('id, proposal_id, user_id, comment, created_at')
       .eq('proposal_id', id)
-      .order('created_at', { ascending: true });
-    if (commErr) throw new Error(commErr.message);
+      .order('created_at', { ascending: true })
+      .limit(100);
+    if (commErr) throw new Error('Failed to load comments.');
 
     return c.html(proposalDetailsPage(proposal, comments || [], 'user'));
-  } catch (err: any) {
-    return c.redirect(`/client/proposals?error=${encodeURIComponent(err.message)}`);
+  } catch {
+    return c.redirect('/client/proposals?error=Proposal+not+found.');
   }
 });
 
@@ -286,11 +354,11 @@ clientRoutes.post('/api/proposals/:id/comments', async (c) => {
   if (!email) return c.redirect('/user/login');
 
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('id').eq('email', email).single();
-    if (!user) throw new Error('User not found');
+    const db = getDbClient(c);
+    const { data: user } = await db.from('users').select('id').eq('email', email).single();
+    if (!user) return c.text('User not found.', 404);
 
-    const { data: proposal, error: propErr } = await supabase
+    const { data: proposal, error: propErr } = await db
       .from('project_proposals')
       .select('id, client_id, status')
       .eq('id', id)
@@ -299,12 +367,11 @@ clientRoutes.post('/api/proposals/:id/comments', async (c) => {
       return c.text('Proposal not found.', 404);
     }
 
-    // Enforce ownership: regular users can only comment on their own proposals
     if (role === 'user' && proposal.client_id !== user.id) {
       return c.text('Forbidden: you do not own this proposal.', 403);
     }
 
-    const { error: commentErr } = await supabase.from('proposal_comments').insert({
+    const { error: commentErr } = await db.from('proposal_comments').insert({
       proposal_id: id,
       user_id: user.id,
       comment
@@ -312,7 +379,7 @@ clientRoutes.post('/api/proposals/:id/comments', async (c) => {
     if (commentErr) throw new Error(commentErr.message);
 
     if (proposal.status === 'pending') {
-      const { error: statusErr } = await supabase
+      const { error: statusErr } = await db
         .from('project_proposals')
         .update({ status: 'negotiating' })
         .eq('id', id);
@@ -321,8 +388,8 @@ clientRoutes.post('/api/proposals/:id/comments', async (c) => {
 
     const redirectPath = role === 'admin' ? `/admin/proposals/${id}` : `/client/proposals/${id}`;
     return c.redirect(redirectPath);
-  } catch (err: any) {
-    return c.text('Failed to post comment: ' + err.message, 500);
+  } catch {
+    return c.text('Failed to post comment.', 500);
   }
 });
 
@@ -331,28 +398,28 @@ clientRoutes.post('/api/proposals/:id/approve', adminAuthMiddleware, async (c) =
   if (!id) return c.redirect('/admin/proposals?error=Invalid proposal ID.');
 
   try {
-    const supabase = getSupabaseClient(c);
-    const { data: proposal, error: propErr } = await supabase
+    const db = getDbClient(c);
+    const { data: proposal, error: propErr } = await db
       .from('project_proposals')
-      .select('*')
+      .select('id, client_id, title, content_description')
       .eq('id', id)
       .single();
     if (propErr || !proposal) throw new Error('Proposal not found');
 
-    const { error: updateErr } = await supabase
+    const { error: updateErr } = await db
       .from('project_proposals')
       .update({ status: 'approved' })
       .eq('id', id);
     if (updateErr) throw new Error(updateErr.message);
 
-    const { data: existingProject } = await supabase
+    const { data: existingProject } = await db
       .from('client_projects')
       .select('id')
       .eq('client_id', proposal.client_id)
       .single();
 
     if (!existingProject) {
-      const { error: projErr } = await supabase.from('client_projects').insert({
+      const { error: projErr } = await db.from('client_projects').insert({
         client_id: proposal.client_id,
         title: proposal.title,
         description: proposal.content_description,
@@ -362,8 +429,9 @@ clientRoutes.post('/api/proposals/:id/approve', adminAuthMiddleware, async (c) =
     }
 
     return c.redirect(`/admin/proposals/${id}?success=Proposal approved and project created!`);
-  } catch (err: any) {
-    return c.redirect(`/admin/proposals/${id}?error=${encodeURIComponent(err.message)}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Approval failed.';
+    return c.redirect(`/admin/proposals/${id}?error=${encodeURIComponent(msg)}`);
   }
 });
 

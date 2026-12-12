@@ -5,6 +5,7 @@ import publicRoutes from './routes/public';
 import analyticsRoutes from './routes/analytics';
 import authRoutes from './routes/auth';
 import adminRoutes from './routes/admin';
+import adminCmsRoutes from './routes/admin-cms';
 import clientRoutes from './routes/client';
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -28,6 +29,7 @@ app.route('/', publicRoutes);
 app.route('/', analyticsRoutes);
 app.route('/', authRoutes);
 app.route('/', adminRoutes);
+app.route('/', adminCmsRoutes);
 app.route('/', clientRoutes);
 
 export default app;

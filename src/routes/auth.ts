@@ -1,18 +1,19 @@
 import { Hono } from 'hono';
-import { deleteCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import {
   verifyPassword,
   hashPassword,
   createSession,
-  getGoogleOAuthUrl
+  buildGoogleOAuthUrl,
+  exchangeGoogleCodeForEmail
 } from '../auth';
 import {
   Bindings,
   Variables,
   getBindings,
+  getDbClient,
   getJwtSecret,
-  getSafeOrigin,
-  getSupabaseClient
+  getSafeOrigin
 } from '../lib/env';
 import { getCurrentUserRole, setAuthCookie } from '../middleware/auth';
 import {
@@ -23,6 +24,8 @@ import {
 } from '../templates';
 
 const authRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+
+const MIN_PASSWORD_LENGTH = 6;
 
 authRoutes.get('/user/login', async (c) => {
   const role = await getCurrentUserRole(c);
@@ -36,15 +39,19 @@ authRoutes.post('/user/login', async (c) => {
 
   try {
     const secret = getJwtSecret(c);
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('*').eq('email', email).single();
+    const db = getDbClient(c);
+    const { data: user } = await db
+      .from('users')
+      .select('email, password_hash, role')
+      .eq('email', email)
+      .single();
     if (user && await verifyPassword(password, user.password_hash as string)) {
       const token = await createSession(email, user.role as 'admin' | 'user', secret);
       setAuthCookie(c, 'user_session', token);
       return c.redirect('/client/dashboard');
     }
-  } catch (err: any) {
-    return c.html(loginPage('user', `Error: ${err.message}`), 500);
+  } catch {
+    return c.html(loginPage('user', 'Authentication service unavailable. Please try again later.'), 500);
   }
 
   return c.html(loginPage('user', 'Invalid email or password.'), 401);
@@ -66,15 +73,15 @@ authRoutes.post('/user/register', async (c) => {
   const email = String(body.email || '').trim();
   const password = String(body.password || '');
 
-  if (!email || password.length < 6) {
+  if (!email || password.length < MIN_PASSWORD_LENGTH) {
     return c.html(registerPage('Valid email and password (min 6 characters) are required.'), 400);
   }
 
   try {
     const secret = getJwtSecret(c);
     const hashed = await hashPassword(password);
-    const supabase = getSupabaseClient(c);
-    const { error } = await supabase.from('users').insert({
+    const db = getDbClient(c);
+    const { error } = await db.from('users').insert({
       email,
       password_hash: hashed,
       role: 'user'
@@ -84,10 +91,11 @@ authRoutes.post('/user/register', async (c) => {
     const token = await createSession(email, 'user', secret);
     setAuthCookie(c, 'user_session', token);
     return c.redirect('/client/dashboard');
-  } catch (err: any) {
-    const errorMsg = err.message?.includes('UNIQUE') || err.message?.includes('duplicate key')
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    const errorMsg = msg.includes('UNIQUE') || msg.includes('duplicate key')
       ? 'Email is already registered.'
-      : `Registration failed: ${err.message}`;
+      : 'Registration failed. Please check your details and try again.';
     return c.html(registerPage(errorMsg), 400);
   }
 });
@@ -115,43 +123,55 @@ authRoutes.post('/user/reset-password', (c) => {
   return c.html(resetPasswordPage('Self-service password reset is disabled.'), 410);
 });
 
-/* --- Google OAuth Integration --- */
+/* --- Direct Google OAuth 2.0 Integration --- */
 
-authRoutes.get('/auth/google', async (c) => {
-  try {
-    const supabase = getSupabaseClient(c);
-    const redirectUrl = `${getSafeOrigin(c)}/auth/callback`;
-    const oauthUrl = await getGoogleOAuthUrl(supabase, redirectUrl);
-    return c.redirect(oauthUrl);
-  } catch (err: any) {
-    const errorText = err.msg || err.message || String(err);
-    if (errorText.includes('provider is not enabled')) {
-      return c.html(loginPage('user', 'Google Sign-In is not enabled in your Supabase Dashboard yet. Please enable Google under Authentication -> Providers in Supabase.'));
-    }
-    return c.html(loginPage('user', `Google sign-in failed: ${errorText}`), 500);
+authRoutes.get('/auth/google', (c) => {
+  const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } = getBindings(c);
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return c.html(loginPage('user', 'Google Sign-In is not configured yet. Please set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.'), 503);
   }
+
+  const origin = getSafeOrigin(c);
+  const redirectUrl = `${origin}/auth/callback`;
+  const state = crypto.randomUUID();
+
+  setCookie(c, 'oauth_state', state, {
+    httpOnly: true,
+    secure: origin.startsWith('https://'),
+    sameSite: 'Lax',
+    path: '/',
+    maxAge: 600
+  });
+
+  const oauthUrl = buildGoogleOAuthUrl(GOOGLE_CLIENT_ID, redirectUrl, state);
+  return c.redirect(oauthUrl);
 });
 
 authRoutes.get('/auth/callback', async (c) => {
   const code = c.req.query('code');
-  if (!code) {
-    return c.redirect('/user/login');
+  const state = c.req.query('state');
+  const expectedState = getCookie(c, 'oauth_state');
+  deleteCookie(c, 'oauth_state', { path: '/' });
+
+  if (!code || !state || !expectedState || state !== expectedState) {
+    return c.html(loginPage('user', 'Invalid or expired Google sign-in state. Please try again.'), 400);
+  }
+
+  const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } = getBindings(c);
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return c.html(loginPage('user', 'Google Sign-In is not configured.'), 503);
   }
 
   try {
     const secret = getJwtSecret(c);
-    const supabase = getSupabaseClient(c);
-    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+    const redirectUrl = `${getSafeOrigin(c)}/auth/callback`;
+    const email = await exchangeGoogleCodeForEmail(code, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, redirectUrl);
 
-    if (error || !data?.user?.email) {
-      return c.html(loginPage('user', `OAuth verification failed: ${error?.message || 'Unknown error'}`), 401);
-    }
-
-    const email = data.user.email;
-    const { data: existingUser } = await supabase.from('users').select('id, role').eq('email', email).single();
+    const db = getDbClient(c);
+    const { data: existingUser } = await db.from('users').select('id').eq('email', email).single();
     if (!existingUser) {
       const dummyHash = await hashPassword(crypto.randomUUID());
-      const { error: insertErr } = await supabase.from('users').insert({
+      const { error: insertErr } = await db.from('users').insert({
         email,
         password_hash: dummyHash,
         role: 'user'
@@ -162,8 +182,8 @@ authRoutes.get('/auth/callback', async (c) => {
     const token = await createSession(email, 'user', secret);
     setAuthCookie(c, 'user_session', token);
     return c.redirect('/client/dashboard');
-  } catch (err: any) {
-    return c.html(loginPage('user', `Google OAuth callback error: ${err.message}`), 500);
+  } catch {
+    return c.html(loginPage('user', 'Google sign-in failed. Please try again.'), 500);
   }
 });
 
@@ -181,15 +201,20 @@ authRoutes.post('/admin/login', async (c) => {
 
   try {
     const secret = getJwtSecret(c);
-    const supabase = getSupabaseClient(c);
-    const { data: user } = await supabase.from('users').select('*').eq('email', email).eq('role', 'admin').single();
+    const db = getDbClient(c);
+    const { data: user } = await db
+      .from('users')
+      .select('email, password_hash, role')
+      .eq('email', email)
+      .eq('role', 'admin')
+      .single();
     if (user && await verifyPassword(password, user.password_hash as string)) {
       const token = await createSession(email, 'admin', secret);
       setAuthCookie(c, 'admin_session', token);
       return c.redirect('/admin/menu');
     }
-  } catch (err: any) {
-    return c.html(loginPage('admin', `Error: ${err.message}`), 500);
+  } catch {
+    return c.html(loginPage('admin', 'Authentication service unavailable. Please check configuration.'), 500);
   }
 
   return c.html(loginPage('admin', 'Invalid admin credentials.'), 401);

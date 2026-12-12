@@ -1,0 +1,35 @@
+name = "nikunj-site"
+main = "src/index.ts"
+compatibility_date = "2026-08-10"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ALLOW_REGISTRATION = "true"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nikunj-portfolio-db"
+database_id = "33838d9a-fd26-490a-9a7c-d5a59a1e0948"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "7362863e7ede4ead80ced1fd13448635"
+
+# Enable R2 in Cloudflare Dashboard and run `wrangler r2 bucket create nikunj-client-uploads`, then uncomment:
+# [[r2_buckets]]
+# binding = "UPLOADS"
+# bucket_name = "nikunj-client-uploads"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[observability]
+enabled = false
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true

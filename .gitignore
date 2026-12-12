@@ -1,8 +1,42 @@
+# Dependencies
 node_modules/
-.wrangler/
+
+# Environment & secrets
 .env
+.env.*
+!.env.example
 .dev.vars
+*.pem
+*.key
+*.cert
+credentials.json
+serviceAccountKey.json
+
+# Build, cache & tool directories
+dist/
+build/
+out/
+.next/
+.cache/
+.wrangler/
+.vercel/
 .agents/
 
-.vercel
-.env*
+# Coverage & test artifacts
+coverage/
+.nyc_output/
+test-results/
+
+# Logs & temp files
+*.log
+npm-debug.log*
+yarn-error.log*
+*.tmp
+*.temp
+*.swp
+*.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
